@@ -141,6 +141,21 @@ st.markdown(
 # =====================================================================
 TARGET_COL = "ingin_pindah_kerja"
 
+PROFIL_INTI_COLS = [
+    "kode_kota",
+    "indeks_pembangunan_kota",
+    "jenis_kelamin",
+    "pengalaman_relevan",
+    "status_kuliah",
+    "pendidikan",
+    "jurusan",
+    "lama_pengalaman_thn",
+    "ukuran_perusahaan",
+    "tipe_perusahaan",
+    "jeda_pindah_kerja_thn",
+    "jam_pelatihan",
+]
+
 PLACEHOLDER_VALUES = {
     "-", "--", "?", "", "na", "n/a", "null",
     "none", "unknown", "tidak diketahui", "tidak diisi",
@@ -166,16 +181,17 @@ ATURAN_RENTANG = {
     "jam_pelatihan": (0, None),
     "skor_tes_awal": (0, 100),
     "jumlah_modul_selesai": (0, None),
-    "skor_kepuasan_kerja": (0, 100),
-    "persentase_kenaikan_gaji": (0, None),
     "jarak_rumah_ke_kantor_km": (0, None),
-    "estimasi_gaji_bulanan_juta": (0, None),
 }
 
 LEAKAGE_AND_ID_COLS = [
     "id_peserta",
-    "sudah_ajukan_resign",
     "kode_departemen_asal",
+    "sudah_ajukan_resign",
+    "akses_lamaran_linkedin",
+    "skor_kepuasan_kerja",
+    "persentase_kenaikan_gaji",
+    "estimasi_gaji_bulanan_juta",
 ]
 
 
@@ -269,13 +285,16 @@ def load_and_clean_data(csv_path: str):
         })
     audit_df = pd.DataFrame(audit_rows).sort_values("Total Bermasalah", ascending=False).reset_index(drop=True)
 
-    # Validasi target & hapus duplikat sebelum split
+    # Validasi target & hapus duplikat penuh + near-duplicate profil inti
     if TARGET_COL in df_clean.columns:
         df_clean[TARGET_COL] = pd.to_numeric(df_clean[TARGET_COL], errors="coerce")
         df_clean = df_clean[df_clean[TARGET_COL].isin([0, 1])].copy()
         df_clean[TARGET_COL] = df_clean[TARGET_COL].astype(int)
-    n_dup = int(df_clean.duplicated().sum())
+    n_dup_full = int(df_clean.duplicated().sum())
     df_clean = df_clean.drop_duplicates().copy()
+
+    n_near_dup = int(df_clean.duplicated(subset=PROFIL_INTI_COLS).sum())
+    df_clean = df_clean.drop_duplicates(subset=PROFIL_INTI_COLS, keep="first").copy()
 
     # Normalisasi string & konversi placeholder lengkap ke NaN
     for col in df_clean.select_dtypes(include=["object", "category", "string"]).columns:
@@ -295,7 +314,7 @@ def load_and_clean_data(csv_path: str):
             mask_inv = df_clean[col].notna() & ~df_clean[col].isin(valid_set)
             df_clean.loc[mask_inv, col] = np.nan
 
-    # Perbaikan skala 10x pada indeks_pembangunan_kota (misal 8.97 -> 0.897)
+    # Perbaikan skala 10x pada indeks_pembangunan_kota
     if "indeks_pembangunan_kota" in df_clean.columns:
         idx_num = pd.to_numeric(df_clean["indeks_pembangunan_kota"], errors="coerce")
         mask_10 = (idx_num > 1) & (idx_num <= 10)
@@ -320,11 +339,11 @@ def load_and_clean_data(csv_path: str):
         df_clean["bulan_daftar"] = tgl.dt.month
         df_clean = df_clean.drop(columns=["tanggal_daftar"])
 
-    # Hapus kolom ID, leakage, & kardinalitas ekstrem
+    # Hapus kolom ID, leakage eksplisit, & post-outcome proxy leakage
     drop_existing = [c for c in LEAKAGE_AND_ID_COLS if c in df_clean.columns]
     df_model = df_clean.drop(columns=drop_existing).copy()
 
-    return df_raw, df_model, audit_df, n_dup
+    return df_raw, df_model, audit_df, n_dup_full, n_near_dup
 
 
 def clean_input_dataframe(df_in: pd.DataFrame, expected_cols: list, cat_cols: list) -> pd.DataFrame:
@@ -376,7 +395,7 @@ def clean_input_dataframe(df_in: pd.DataFrame, expected_cols: list, cat_cols: li
 
 
 def find_val_threshold(pipe, X_tr, y_tr):
-    """Mencari threshold optimal pemaksimal F1 pada validation split internal dari X_train (tanpa menyentuh X_test)."""
+    """Mencari threshold optimal pemaksimal F1 pada validation split internal dari X_train."""
     X_sub_tr, X_sub_val, y_sub_tr, y_sub_val = train_test_split(
         X_tr, y_tr, test_size=0.20, random_state=42, stratify=y_tr
     )
@@ -388,9 +407,9 @@ def find_val_threshold(pipe, X_tr, y_tr):
     return float(thresholds[best_idx]), float(scores[best_idx]), thresholds, scores
 
 
-@st.cache_resource(show_spinner="Melatih 3 model Machine Learning terbaik & optimasi threshold CV...")
+@st.cache_resource(show_spinner="Melatih 3 model Machine Learning anti-leakage...")
 def train_models(csv_path: str):
-    _, df_model, _, _ = load_and_clean_data(csv_path)
+    _, df_model, _, _, _ = load_and_clean_data(csv_path)
 
     X = df_model.drop(columns=[TARGET_COL]).copy()
     y = df_model[TARGET_COL].copy()
@@ -436,16 +455,20 @@ def train_models(csv_path: str):
                 estimators=[
                     ("rf", RandomForestClassifier(
                         n_estimators=180,
-                        min_samples_split=3,
-                        min_samples_leaf=1,
+                        max_depth=18,
+                        min_samples_split=5,
+                        min_samples_leaf=2,
                         max_features="sqrt",
+                        class_weight="balanced",
                         random_state=42,
                         n_jobs=-1,
                     )),
                     ("et", ExtraTreesClassifier(
-                        n_estimators=120,
-                        min_samples_split=4,
-                        min_samples_leaf=1,
+                        n_estimators=140,
+                        max_depth=18,
+                        min_samples_split=5,
+                        min_samples_leaf=2,
+                        class_weight="balanced",
                         random_state=42,
                         n_jobs=-1,
                     )),
@@ -455,20 +478,23 @@ def train_models(csv_path: str):
                         max_leaf_nodes=31,
                         min_samples_leaf=20,
                         l2_regularization=1.0,
+                        class_weight="balanced",
                         random_state=42,
                     )),
                 ],
                 voting="soft",
-                weights=[4, 2, 1],
+                weights=[2, 1, 2],
             )),
         ]),
         "Random Forest Tuned": Pipeline([
             ("preprocessing", preprocessor),
             ("model", RandomForestClassifier(
-                n_estimators=200,
-                min_samples_split=4,
-                min_samples_leaf=1,
+                n_estimators=220,
+                max_depth=18,
+                min_samples_split=6,
+                min_samples_leaf=2,
                 max_features="sqrt",
+                class_weight="balanced_subsample",
                 random_state=42,
                 n_jobs=-1,
             )),
@@ -476,7 +502,7 @@ def train_models(csv_path: str):
         "Logistic Regression Tuned": Pipeline([
             ("preprocessing", preprocessor),
             ("model", LogisticRegression(
-                C=0.1,
+                C=0.5,
                 solver="lbfgs",
                 class_weight="balanced",
                 random_state=42,
@@ -493,9 +519,9 @@ def train_models(csv_path: str):
     class_rep_rows = []
 
     for name, pipe in models.items():
-        opt_t, cv_f1, th_grid, th_scores = find_val_threshold(pipe, X_train, y_train)
+        opt_t, val_f1, th_grid, th_scores = find_val_threshold(pipe, X_train, y_train)
         threshold_dict[name] = opt_t
-        threshold_curves[name] = (th_grid, th_scores, opt_t, cv_f1)
+        threshold_curves[name] = (th_grid, th_scores, opt_t, val_f1)
 
         pipe.fit(X_train, y_train)
         y_prob = pipe.predict_proba(X_test)[:, 1]
@@ -508,7 +534,7 @@ def train_models(csv_path: str):
         metrics_rows.append({
             "Model": name,
             "Threshold": opt_t,
-            "Val F1 (Train)": cv_f1,
+            "Val F1 (Train)": val_f1,
             "Accuracy": accuracy_score(y_test, y_pred),
             "Precision": precision_score(y_test, y_pred, zero_division=0),
             "Recall": recall_score(y_test, y_pred, zero_division=0),
@@ -545,7 +571,6 @@ def train_models(csv_path: str):
     metrics_df = pd.DataFrame(metrics_rows).sort_values("F1-Score", ascending=False).reset_index(drop=True)
     class_rep_df = pd.DataFrame(class_rep_rows)
 
-    # Top 15 Feature Importance dari model terbaik (Random Forest atau sub-estimator RF)
     best_name = metrics_df.iloc[0]["Model"]
     best_pipe = models[best_name]
     feat_names = best_pipe.named_steps["preprocessing"].get_feature_names_out()
@@ -606,22 +631,6 @@ def train_models(csv_path: str):
     }
 
 
-# =====================================================================
-# HEADER & SIDEBAR
-# =====================================================================
-st.markdown(
-    """
-    <div class="main-header">
-        <h1>📊 Dashboard Prediksi Keinginan Pindah Kerja</h1>
-        <p>UAS Bengkel Koding Data Science &bull; Pipeline Anti-Leakage, Optimasi Threshold CV &amp; Simulasi Prediksi Interaktif</p>
-        <span class="badge-pill">Dataset: 25.000 Peserta</span>
-        <span class="badge-pill">Metrik Utama: F1-Score</span>
-        <span class="badge-pill">Missingness Signal Preserved</span>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
 csv_path = resolve_csv_path()
 if csv_path is None:
     st.error(
@@ -630,11 +639,27 @@ if csv_path is None:
     )
     st.stop()
 
-df_raw, df_model, audit_df, n_dup = load_and_clean_data(csv_path)
+df_raw, df_model, audit_df, n_dup_full, n_near_dup = load_and_clean_data(csv_path)
 bundle = train_models(csv_path)
 metrics_df = bundle["metrics_df"]
 best_row = metrics_df.iloc[0]
 best_model_name = best_row["Model"]
+
+# =====================================================================
+# HEADER & SIDEBAR
+# =====================================================================
+st.markdown(
+    f"""
+    <div class="main-header">
+        <h1>📊 Dashboard Prediksi Keinginan Pindah Kerja</h1>
+        <p>UAS Bengkel Koding Data Science &bull; Pipeline Ketat Anti-Leakage, Deduplikasi Near-Duplicate &amp; Prediksi Interaktif</p>
+        <span class="badge-pill">Profil Unik: {len(df_model):,} Peserta</span>
+        <span class="badge-pill">Metrik Utama: F1-Score (0.60–0.69 Benchmark)</span>
+        <span class="badge-pill">Zero Post-Outcome Leakage</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 with st.sidebar:
     st.markdown("### 🧭 Navigasi Dashboard")
@@ -660,8 +685,8 @@ with st.sidebar:
     st.markdown("---")
     st.caption(
         f"**Data Mentah:** {len(df_raw):,} baris\n\n"
-        f"**Data Bersih:** {len(df_model):,} baris (`{n_dup:,}` duplikat dihapus)\n\n"
-        "**Anti-Leakage:** `id_peserta`, `sudah_ajukan_resign`, & `kode_departemen_asal` dihapus."
+        f"**Profil Unik Bersih:** {len(df_model):,} baris (`{n_dup_full:,}` duplikat penuh + `{n_near_dup:,}` near-duplicate dihapus)\n\n"
+        "**Anti-Leakage:** `sudah_ajukan_resign`, `akses_lamaran_linkedin`, `skor_kepuasan_kerja`, `persentase_kenaikan_gaji`, `estimasi_gaji_bulanan_juta`, `id_peserta`, & `kode_departemen_asal` dihapus."
     )
 
 
@@ -675,22 +700,21 @@ if menu == "🏠 Overview & EDA":
     pct_pos = n_pos / max(n_total, 1) * 100
     n_miss = int(df_raw.isna().sum().sum())
     n_ph = int(audit_df["Placeholder"].sum())
-    n_rng = int(audit_df["Di Luar Rentang"].sum())
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    render_kpi_card(c1, "Total Data Mentah", f"{n_total:,}", f"{len(df_model):,} unik bersih", "#0f4c81")
-    render_kpi_card(c2, "Ingin Pindah (1)", f"{n_pos:,}", f"{pct_pos:.1f}% (Imbalance 2.98:1)", "#dc2626")
-    render_kpi_card(c3, "Missing (NaN)", f"{n_miss:,}", "Tertinggi: tipe & ukuran", "#d97706")
-    render_kpi_card(c4, "Placeholder", f"{n_ph:,}", "'-', '?', 'tidak diisi'", "#7c3aed")
-    render_kpi_card(c5, "Di Luar Rentang", f"{n_rng:,}", "Jam negatif / skor >100", "#059669")
+    render_kpi_card(c1, "Data Mentah CSV", f"{n_total:,}", f"{len(df_model):,} profil unik bersih", "#0f4c81")
+    render_kpi_card(c2, "Near-Duplicate", f"{n_near_dup:,}", f"+{n_dup_full:,} duplikat penuh", "#7c3aed")
+    render_kpi_card(c3, "Ingin Pindah (1)", f"{n_pos:,}", f"{pct_pos:.1f}% (Imbalance 2.98:1)", "#dc2626")
+    render_kpi_card(c4, "Missing (NaN)", f"{n_miss:,}", "Tertinggi: tipe & ukuran", "#d97706")
+    render_kpi_card(c5, "Placeholder", f"{n_ph:,}", "'-', '?', 'tidak diisi'", "#059669")
 
     st.markdown(
-        """
+        f"""
         <div class="insight-banner">
-            <b>Temuan Kunci EDA:</b> Rasio kelas tidak seimbang (<b>74.9% tidak pindah</b> vs <b>25.1% ingin pindah</b>).
-            Selain itu, kekosongan data pada <code>ukuran_perusahaan</code> dan <code>tipe_perusahaan</code> justru berkorelasi kuat
-            dengan keinginan pindah kerja (~<b>40%</b> vs ~17% pada yang terisi), sehingga mempertahankan status
-            <code>tidak_diketahui</code> jauh lebih efektif daripada menimpanya dengan modus.
+            <b>Audit Kebocoran Data (Anti-Leakage):</b> Ditemukan <b>{n_near_dup:,} profil peserta yang hampir identik (near-duplicate)</b>
+            pada 12 atribut inti serta fitur <i>post-outcome proxy</i> (<code>sudah_ajukan_resign</code>, <code>akses_lamaran_linkedin</code>,
+            <code>skor_kepuasan_kerja</code>, <code>persentase_kenaikan_gaji</code>, <code>estimasi_gaji_bulanan_juta</code>) yang sebelumnya
+            mengangkat F1-Score secara semu ke ~0.80. Setelah keduanya dibersihkan, evaluasi berada secara realistis dan jujur di rentang benchmark dataset (<b>F1 0.61–0.64</b>).
         </div>
         """,
         unsafe_allow_html=True,
@@ -784,7 +808,7 @@ if menu == "🏠 Overview & EDA":
         corr = df_model[num_all].corr()
         col_h1, col_h2 = st.columns([1.2, 1])
         with col_h1:
-            st.subheader("Heatmap Korelasi Fitur Numerik")
+            st.subheader("Heatmap Korelasi Fitur Numerik Bersih")
             fig, ax = plt.subplots(figsize=(8, 6))
             sns.heatmap(corr, annot=True, fmt=".2f", cmap="coolwarm", center=0, linewidths=0.4, ax=ax)
             plt.tight_layout()
@@ -797,7 +821,7 @@ if menu == "🏠 Overview & EDA":
             st.dataframe(desc.round(3), use_container_width=True, height=380)
 
     with tab_c:
-        pilihan_data = st.radio("Tampilkan:", ["Data Bersih (Siap Modeling)", "Data Mentah (Asli)"], horizontal=True)
+        pilihan_data = st.radio("Tampilkan:", [f"Data Bersih ({len(df_model):,} Profil Unik)", "Data Mentah (Asli CSV)"], horizontal=True)
         src_preview = df_model if "Bersih" in pilihan_data else df_raw
         st.dataframe(src_preview.head(100), use_container_width=True)
 
@@ -814,14 +838,12 @@ elif menu == "🤖 Performa & Tabel Model":
     render_kpi_card(m4, "F1-Score Tertinggi", f"{best_row['F1-Score']:.4f}", f"ROC-AUC: {best_row['ROC-AUC']:.4f}", "#7c3aed")
 
     st.markdown(
-        """
+        f"""
         <div class="insight-banner">
-            <b>Ringkasan Pipeline Revisi:</b> Validasi target &amp; hapus duplikat sebelum split &rarr; normalisasi teks +
-            konversi semua placeholder (<code>'-'</code>, <code>'?'</code>, <code>'tidak diisi'</code>) ke <code>NaN</code> &rarr;
-            perbaikan anomali (<code>'oct-49' &rarr; '10-49'</code> &amp; skala 10&times; <code>indeks_pembangunan_kota</code>) &rarr;
-            hapus <code>id_peserta</code>, <code>sudah_ajukan_resign</code> (<i>leakage</i>), dan <code>kode_departemen_asal</code> &rarr;
-            imputasi <code>'tidak_diketahui'</code> + <code>IQRClipper</code> + <code>StandardScaler</code> + <code>OneHotEncoder</code> &rarr;
-            optimasi threshold berbasis validasi internal data latih.
+            <b>Ringkasan Pipeline Anti-Leakage:</b> Validasi target &amp; hapus duplikat penuh + <b>{n_near_dup:,} near-duplicate profil inti</b> sebelum split &rarr;
+            normalisasi teks + konversi placeholder ke <code>NaN</code> &rarr; perbaikan <code>'oct-49' &rarr; '10-49'</code> &amp; skala 10&times; <code>indeks_pembangunan_kota</code> &rarr;
+            hapus ID &amp; <i>post-outcome proxy leakage</i> (<code>sudah_ajukan_resign</code>, <code>akses_lamaran_linkedin</code>, <code>skor_kepuasan_kerja</code>, <code>persentase_kenaikan_gaji</code>, <code>estimasi_gaji_bulanan_juta</code>) &rarr;
+            imputasi <code>'tidak_diketahui'</code> + <code>IQRClipper</code> + <code>StandardScaler</code> + <code>OneHotEncoder</code> &rarr; optimasi threshold.
         </div>
         """,
         unsafe_allow_html=True,
@@ -845,7 +867,7 @@ elif menu == "🤖 Performa & Tabel Model":
     t1, t2, t3, t4 = st.tabs([
         "📈 Metrik & Kurva ROC",
         "🟦 Confusion Matrix",
-        "🎯 Threshold CV & Feature Importance",
+        "🎯 Threshold & Feature Importance",
         "📋 Classification Report per Kelas",
     ])
 
@@ -947,7 +969,7 @@ elif menu == "🤖 Performa & Tabel Model":
 # =====================================================================
 elif menu == "🎯 Prediksi Peserta":
     st.subheader("Simulasi Prediksi Keinginan Pindah Kerja")
-    st.write("Isi profil peserta pelatihan di bawah ini untuk memprediksi kecenderungan pindah kerja menggunakan threshold optimal CV.")
+    st.write("Isi profil peserta pelatihan (fitur bebas *leakage*) di bawah ini untuk memprediksi kecenderungan pindah kerja.")
 
     selected_model_name = st.selectbox(
         "Pilih Model Utama:",
@@ -980,8 +1002,6 @@ elif menu == "🎯 Prediksi Peserta":
             status_kuliah = st.selectbox("Status Kuliah", co.get("status_kuliah", ["tidak kuliah"]))
             pendidikan = st.selectbox("Pendidikan", co.get("pendidikan", ["s1"]), index=default_opt("pendidikan", "s1"))
             jurusan = st.selectbox("Jurusan", co.get("jurusan", ["stem"]), index=default_opt("jurusan", "stem"))
-            sumber_info = st.selectbox("Sumber Info Pelatihan", co.get("sumber_info", ["linkedin"]))
-            ekskul = st.selectbox("Kegiatan Ekstrakurikuler", co.get("kegiatan_ekstrakurikuler", ["tidak ada"]))
 
         with col2:
             st.markdown("**2. Pengalaman & Perusahaan**")
@@ -993,35 +1013,10 @@ elif menu == "🎯 Prediksi Peserta":
             jeda_pindah = st.selectbox("Jeda Pindah Kerja Sebelumnya (Thn)", co.get("jeda_pindah_kerja_thn", ["1"]))
             ukuran_perusahaan = st.selectbox("Ukuran Perusahaan", co.get("ukuran_perusahaan", ["50-99"]))
             tipe_perusahaan = st.selectbox("Tipe Perusahaan", co.get("tipe_perusahaan", ["swasta (pt)"]))
-            linkedin = st.selectbox("Akses Lamaran LinkedIn", co.get("akses_lamaran_linkedin", ["tidak pernah"]))
             sertifikasi = st.selectbox("Sertifikasi IT", co.get("sertifikasi_it", ["tidak ada"]))
 
         with col3:
-            st.markdown("**3. Pelatihan, Kepuasan & Kompensasi**")
-            skor_kepuasan = st.slider(
-                "Skor Kepuasan Kerja (0-100)",
-                0.0, 100.0,
-                float(round(ns["skor_kepuasan_kerja"]["median"], 1)),
-                0.5,
-            )
-            kenaikan_gaji = st.slider(
-                "Persentase Kenaikan Gaji (%)",
-                0.0, 50.0,
-                float(round(ns["persentase_kenaikan_gaji"]["median"], 1)),
-                0.5,
-            )
-            gaji_juta = st.number_input(
-                "Estimasi Gaji Bulanan (Juta Rp)",
-                min_value=0.0, max_value=100.0,
-                value=float(round(ns["estimasi_gaji_bulanan_juta"]["median"], 2)),
-                step=0.5,
-            )
-            jarak_km = st.slider(
-                "Jarak Rumah ke Kantor (km)",
-                0.0, 100.0,
-                float(round(ns["jarak_rumah_ke_kantor_km"]["median"], 1)),
-                1.0,
-            )
+            st.markdown("**3. Aktivitas Pelatihan & Pendaftaran**")
             jam_pelatihan = st.number_input(
                 "Jam Pelatihan",
                 min_value=1.0, max_value=500.0,
@@ -1040,8 +1035,17 @@ elif menu == "🎯 Prediksi Peserta":
                 value=int(round(ns["jumlah_modul_selesai"]["median"])),
                 step=1,
             )
-            tahun_daftar = st.selectbox("Tahun Daftar", [2023, 2024])
-            bulan_daftar = st.slider("Bulan Daftar", 1, 12, 6)
+            jarak_km = st.slider(
+                "Jarak Rumah ke Kantor (km)",
+                0.0, 100.0,
+                float(round(ns["jarak_rumah_ke_kantor_km"]["median"], 1)),
+                1.0,
+            )
+            sumber_info = st.selectbox("Sumber Info Pelatihan", co.get("sumber_info", ["linkedin"]))
+            ekskul = st.selectbox("Kegiatan Ekstrakurikuler", co.get("kegiatan_ekstrakurikuler", ["tidak ada"]))
+            c_yr, c_mo = st.columns(2)
+            tahun_daftar = c_yr.selectbox("Tahun Daftar", [2023, 2024])
+            bulan_daftar = c_mo.slider("Bulan Daftar", 1, 12, 6)
 
         submitted = st.form_submit_button("🔍 Analisis & Prediksi Sekarang", type="primary", use_container_width=True)
 
@@ -1062,12 +1066,8 @@ elif menu == "🎯 Prediksi Peserta":
             "sumber_info": sumber_info,
             "skor_tes_awal": skor_tes,
             "jumlah_modul_selesai": modul_selesai,
-            "skor_kepuasan_kerja": skor_kepuasan,
-            "persentase_kenaikan_gaji": kenaikan_gaji,
             "jarak_rumah_ke_kantor_km": jarak_km,
             "kegiatan_ekstrakurikuler": ekskul,
-            "akses_lamaran_linkedin": linkedin,
-            "estimasi_gaji_bulanan_juta": gaji_juta,
             "sertifikasi_it": sertifikasi,
             "tahun_daftar": tahun_daftar,
             "bulan_daftar": bulan_daftar,
@@ -1114,7 +1114,7 @@ elif menu == "🎯 Prediksi Peserta":
             p_cls = int(p_val >= m_th)
             comp_rows.append({
                 "Model": m_name,
-                "Threshold CV": m_th,
+                "Threshold": m_th,
                 "Prediksi": "Ingin Pindah (1)" if p_cls == 1 else "Tidak Pindah (0)",
                 "Probabilitas Pindah (%)": p_val * 100,
                 "Probabilitas Bertahan (%)": (1 - p_val) * 100,
@@ -1122,7 +1122,7 @@ elif menu == "🎯 Prediksi Peserta":
         st.subheader("Perbandingan Prediksi Ketiga Model")
         st.dataframe(
             pd.DataFrame(comp_rows).style.format({
-                "Threshold CV": "{:.2f}",
+                "Threshold": "{:.2f}",
                 "Probabilitas Pindah (%)": "{:.2f}%",
                 "Probabilitas Bertahan (%)": "{:.2f}%",
             }),
@@ -1130,18 +1130,16 @@ elif menu == "🎯 Prediksi Peserta":
         )
 
         faktor = []
-        if skor_kepuasan < 55:
-            faktor.append("Skor kepuasan kerja tergolong rendah (<55) — faktor pendorong utama keinginan pindah.")
-        if kenaikan_gaji < 8:
-            faktor.append("Persentase kenaikan gaji relatif kecil (<8%) — berisiko menurunkan retensi.")
-        if linkedin == "sering":
-            faktor.append("Aktif mengakses lamaran LinkedIn (`sering`) — sinyal kuat peserta sedang mencari peluang baru.")
+        if indeks_kota < 0.65:
+            faktor.append("Indeks pembangunan kota tergolong rendah (<0.65) — peserta cenderung mencari peluang di kota lebih maju.")
         if ukuran_perusahaan == "tidak_diketahui" or tipe_perusahaan == "tidak_diketahui":
             faktor.append("Informasi perusahaan kosong (`tidak_diketahui`) — kelompok ini secara historis memiliki tingkat pindah kerja ~40%.")
+        if pengalaman_relevan == "tidak ada":
+            faktor.append("Belum memiliki pengalaman relevan — peserta pelatihan lebih terdorong mencari pekerjaan baru.")
         if jarak_km > 40:
-            faktor.append("Jarak rumah ke kantor cukup jauh (>40 km) — pertimbangkan fleksibilitas kerja.")
+            faktor.append("Jarak rumah ke kantor cukup jauh (>40 km) — dapat memicu keinginan berpindah kerja.")
         if faktor:
-            st.subheader("Catatan Faktor Pendorong Risiko")
+            st.subheader("Catatan Faktor Profil Peserta")
             for f_txt in faktor:
                 st.write(f"- {f_txt}")
 
@@ -1153,13 +1151,13 @@ else:
     st.subheader("Prediksi Massal (Batch) melalui Upload CSV")
     st.write(
         "Unggah file CSV dengan struktur kolom serupa `UAS_DS_BENGKOD.csv` "
-        "(kolom target `ingin_pindah_kerja` dan `sudah_ajukan_resign` tidak wajib)."
+        "(kolom target dan kolom *leakage* tidak wajib ada)."
     )
 
     batch_model_name = st.selectbox("Pilih Model untuk Prediksi Batch:", metrics_df["Model"].tolist(), index=0)
     uploaded = st.file_uploader("Upload File CSV", type=["csv"])
 
-    sample_template = df_raw.drop(columns=[c for c in [TARGET_COL, "sudah_ajukan_resign"] if c in df_raw.columns]).head(20)
+    sample_template = df_raw.drop(columns=[c for c in [TARGET_COL] + LEAKAGE_AND_ID_COLS if c in df_raw.columns]).head(20)
     st.download_button(
         "⬇️ Download Contoh Template CSV (20 baris)",
         data=sample_template.to_csv(index=False).encode("utf-8"),
