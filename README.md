@@ -1,13 +1,18 @@
 # UAS Bengkel Koding Data Science — Prediksi Keinginan Pindah Kerja
 
-Dashboard **Streamlit** dan notebook analisis untuk memprediksi keinginan pindah kerja peserta pelatihan berdasarkan dataset `UAS_DS_BENGKOD.csv`.
+Dashboard **Streamlit** dan notebook analisis lengkap untuk memprediksi keinginan pindah kerja peserta pelatihan (`ingin_pindah_kerja`) berdasarkan dataset `UAS_DS_BENGKOD.csv`.
 
 ## Struktur File Utama
-- `app.py` — Aplikasi web Streamlit (Overview & EDA, Performa & Tabel Model, Prediksi Peserta, dan Prediksi Batch CSV)
+- `UAS_BENGKOD_RAN.ipynb` — Notebook utama (EDA lengkap, Direct Modeling baseline, Preprocessing anti-leakage, Hyperparameter Tuning + optimasi threshold CV, perbandingan 9 model, Feature Importance, dan ekspor model)
+- `app.py` — Aplikasi web Streamlit interaktif (Overview & EDA, Performa & Tabel Model, Simulasi Prediksi Peserta, dan Prediksi Batch CSV)
 - `requirements.txt` — Daftar dependency untuk lokal dan Streamlit Community Cloud
 - `.streamlit/config.toml` — Konfigurasi tema dan server Streamlit
-- `UAS_BENGKOD.ipynb` — Notebook EDA, Direct Modeling, Preprocessing, Hyperparameter Tuning, dan tabel analisis lengkap
-- `UAS_DS_BENGKOD.csv` — Dataset pelatihan (25.000 baris, 27 kolom)
+- `UAS_DS_BENGKOD.csv` — Dataset pelatihan (25.000 baris unik, 27 kolom awal)
+
+## Ringkasan Perbaikan Utama
+1. Pembersihan placeholder lengkap (`'-'`, `'?'`, `'tidak diisi'`, dll.) dan anomali (`'oct-49' -> '10-49'`, skala `indeks_pembangunan_kota`, dan nilai di luar rentang logis).
+2. Penghapusan `1.588` baris duplikat sebelum split dan penghapusan fitur *leakage* (`sudah_ajukan_resign`) serta kolom ber-kardinalitas ekstrem (`kode_departemen_asal`).
+3. Pelestarian sinyal *missingness* kategori dengan imputasi `'tidak_diketahui'` (bukan modus) serta optimasi *decision threshold* berbasis *Out-of-Fold Cross-Validation*.
 
 ## Menjalankan Secara Lokal
 ```bash
@@ -22,4 +27,4 @@ streamlit run app.py
    - **Repository:** `rndy44/bengkod`
    - **Branch:** `main`
    - **Main file path:** `app.py`
-4. Klik **Deploy!** dan tunggu proses instalasi selesai (~1–2 menit).
+4. Klik **Deploy!** (setiap kali ada `git push` ke `main`, Streamlit Cloud akan otomatis memperbarui aplikasi).
